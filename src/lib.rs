@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
-#![forbid(unsafe_code)]
+// `encryption::cipher` alone opts out, to call CommonCrypto on Apple targets.
+#![deny(unsafe_code)]
 #![deny(clippy::all)]
 
 pub mod content;

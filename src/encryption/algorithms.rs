@@ -1,81 +1,28 @@
-use super::DecryptionError;
-use super::rc4::Rc4;
+use super::cipher::{aes_cbc, aes256_ecb, random, rc4};
+use super::{DecryptionError, Direction};
 use crate::encodings;
 use crate::encryption::Permissions;
 use crate::{Document, Error, Object};
-use aes::cipher::{BlockModeDecrypt as _, BlockModeEncrypt as _, KeyInit as _, KeyIvInit as _};
 use md5::{Digest as _, Md5};
-use rand::RngExt as _;
 use sha2::{Sha256, Sha384, Sha512};
 
-type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
-type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
-type Aes256EbcEnc = ecb::Encryptor<aes::Aes256>;
-
-type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
-type Aes256EbcDec = ecb::Decryptor<aes::Aes256>;
-type AesBlock = aes::cipher::Block<aes::Aes128>;
-
-fn aes_block_mut(block: &mut [u8]) -> &mut AesBlock {
-    block.try_into().expect("AES block must be 16 bytes")
-}
+/// Algorithms 2.A, 8 and 9 wrap the file encryption key with a zero IV and no padding.
+const ZERO_IV: [u8; 16] = [0; 16];
 
 /// The 19-round RC4 loop of Algorithms 3, 5 and 7 (revisions 3 and above):
 /// each round keys RC4 with the file key XORed by the round counter. The
 /// rounds run 1..=19 when building `/O` and `/U`, and 19..=1 when recovering a
 /// user password from `/O`; RC4 is symmetric, so the only difference is which
 /// way the counter runs.
-fn rc4_rounds(mut data: Vec<u8>, file_key: &[u8], rounds: impl IntoIterator<Item = u8>) -> Vec<u8> {
+fn rc4_rounds(data: &mut [u8], file_key: &[u8], rounds: impl IntoIterator<Item = u8>) -> Result<(), DecryptionError> {
     let mut key = vec![0u8; file_key.len()];
     for i in rounds {
         for (in_byte, out_byte) in file_key.iter().zip(key.iter_mut()) {
             *out_byte = in_byte ^ i;
         }
-        data = Rc4::new(&key).encrypt(&data);
+        rc4(&key, data)?;
     }
-    data
-}
-
-/// Apply a 16-byte-block cipher to every block of `data` in place, which is how
-/// the spec's "no padding, whole blocks" AES uses in Algorithms 2.B, 8, 9, 10
-/// and 13 all behave. The key is always 32 bytes: either the file encryption key
-/// or an Algorithm 2.B hash.
-fn aes256_cbc(data: &mut [u8], key: [u8; 32], encrypt: bool) {
-    let iv = [0u8; 16];
-    if encrypt {
-        let mut cipher = Aes256CbcEnc::new(&key.into(), &iv.into());
-        for block in data.as_chunks_mut::<16>().0 {
-            cipher.encrypt_block(aes_block_mut(block));
-        }
-    } else {
-        let mut cipher = Aes256CbcDec::new(&key.into(), &iv.into());
-        for block in data.as_chunks_mut::<16>().0 {
-            cipher.decrypt_block(aes_block_mut(block));
-        }
-    }
-}
-
-/// The AES-256-ECB counterpart of [`aes256_cbc`], used for the 16-byte
-/// `/Perms` block of Algorithms 10 and 13.
-fn aes256_ecb(data: &mut [u8; 16], key: [u8; 32], encrypt: bool) {
-    if encrypt {
-        let mut cipher = Aes256EbcEnc::new(&key.into());
-        for block in data.as_chunks_mut::<16>().0 {
-            cipher.encrypt_block(aes_block_mut(block));
-        }
-    } else {
-        let mut cipher = Aes256EbcDec::new(&key.into());
-        for block in data.as_chunks_mut::<16>().0 {
-            cipher.decrypt_block(aes_block_mut(block));
-        }
-    }
-}
-
-/// Reinterpret a 32-byte Algorithm 2.B hash as the AES-256 key it is.
-fn aes256_key(hash: &[u8]) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    key.copy_from_slice(hash);
-    key
+    Ok(())
 }
 
 /// Truncate a sanitized password to the 127 bytes Algorithms 2.A, 2.B, 11 and 12
@@ -468,11 +415,11 @@ impl PasswordAlgorithm {
         // owner password.
         if self.compute_hash(password, owner_validation_salt, Some(&self.user_value))? == hashed_owner_password {
             // Algorithm 2.B over password + owner key salt + U gives the key for /OE.
-            let key = aes256_key(&self.compute_hash(password, owner_key_salt, Some(&self.user_value))?);
+            let key = self.compute_hash(password, owner_key_salt, Some(&self.user_value))?;
 
             // Decrypt /OE with AES-256 CBC, zero IV, no padding: the result is the file key.
             let mut owner_encrypted = self.owner_encrypted.clone();
-            aes256_cbc(&mut owner_encrypted, key, false);
+            aes_cbc(&key, &ZERO_IV, &mut owner_encrypted, Direction::Decrypt)?;
 
             return Ok(owner_encrypted);
         }
@@ -481,11 +428,11 @@ impl PasswordAlgorithm {
         // a match with U means the user password.
         if self.compute_hash(password, user_validation_salt, None)? == hashed_user_password {
             // Algorithm 2.B over password + user key salt gives the key for /UE.
-            let key = aes256_key(&self.compute_hash(password, user_key_salt, None)?);
+            let key = self.compute_hash(password, user_key_salt, None)?;
 
             // Decrypt /UE with AES-256 CBC, zero IV, no padding: the result is the file key.
             let mut user_encrypted = self.user_encrypted.clone();
-            aes256_cbc(&mut user_encrypted, key, false);
+            aes_cbc(&key, &ZERO_IV, &mut user_encrypted, Direction::Decrypt)?;
 
             // Algorithm 13: /Perms must decrypt to "adb" at bytes 9-11 with permissions equal to P.
             self.validate_permissions(&user_encrypted)?;
@@ -547,14 +494,8 @@ impl PasswordAlgorithm {
 
             // AES-128 CBC, no padding, key = K[0..16], IV = K[16..32]. 64 repetitions make K1 a
             // multiple of 16 bytes, so no padding is needed.
-            let key: &[u8; 16] = k[..16].try_into().expect("hash key must be 16 bytes");
             let iv: &[u8; 16] = k[16..32].try_into().expect("hash IV must be 16 bytes");
-
-            let mut encryptor = Aes128CbcEnc::new(key.into(), iv.into());
-
-            for block in k1.as_chunks_mut::<16>().0 {
-                encryptor.encrypt_block(aes_block_mut(block));
-            }
+            aes_cbc(&k[..16], iv, &mut k1, Direction::Encrypt)?;
 
             let e = k1;
 
@@ -606,12 +547,13 @@ impl PasswordAlgorithm {
 
         // Encrypt the result of the previous step using an RC4 encryption function with the RC4 file
         // encryption key obtained in the step before the previous step.
-        let mut result = Rc4::new(&hash).encrypt(padded_password(user_password));
+        let mut result = padded_password(user_password).to_vec();
+        rc4(&hash, &mut result)?;
 
         // Revision 3+: 19 RC4 rounds, each key being the file key XORed with the counter byte
         // (1 to 19).
         if self.revision >= 3 {
-            result = rc4_rounds(result, &hash, 1..=19);
+            rc4_rounds(&mut result, &hash, 1..=19)?;
         }
 
         // Store the output from the final invocation of the RC4 function as the value of the O entry
@@ -635,7 +577,8 @@ impl PasswordAlgorithm {
 
         // Encrypt the 32-byte padding string using an RC4 encryption function with the file encryption
         // key from the preceding step.
-        let result = Rc4::new(&file_encryption_key).encrypt(PAD_BYTES);
+        let mut result = PAD_BYTES.to_vec();
+        rc4(&file_encryption_key, &mut result)?;
 
         // Store the result of the previous step as the value of the U entry in the encryption dictionary.
         Ok(result)
@@ -668,16 +611,16 @@ impl PasswordAlgorithm {
 
         // Encrypt the 16-byte result of the hash, using an RC4 encryption function with the file
         // encryption key.
-        let result = Rc4::new(&file_encryption_key).encrypt(hash);
+        let mut result = hash.to_vec();
+        rc4(&file_encryption_key, &mut result)?;
 
         // 19 RC4 rounds, each key being the file key XORed with the counter byte (1 to 19).
-        let mut result = rc4_rounds(result, &file_encryption_key, 1..=19);
+        rc4_rounds(&mut result, &file_encryption_key, 1..=19)?;
 
         // Pad the final RC4 output to 32 bytes; that is /U.
         result.resize(32, 0);
 
-        let mut rng = rand::rng();
-        rng.fill(&mut result[16..]);
+        random(&mut result[16..])?;
 
         Ok(result)
     }
@@ -761,11 +704,11 @@ impl PasswordAlgorithm {
         // (19 down to 1). RC4 is symmetric, so decrypting is the same round
         // function run in the opposite order.
         if self.revision >= 3 {
-            result = rc4_rounds(result, &hash, (1..=19).rev());
+            rc4_rounds(&mut result, &hash, (1..=19).rev())?;
         }
 
         // Decrypt /O with RC4 using the file encryption key.
-        result = Rc4::new(&hash).decrypt(&result);
+        rc4(&hash, &mut result)?;
 
         // The result purports to be the user password: authenticate it with Algorithm 5, then feed
         // it to Algorithm 2 to derive the file key.
@@ -820,7 +763,7 @@ impl PasswordAlgorithm {
         &self, file_encryption_key: &[u8], password: &[u8], user_key: Option<&[u8]>,
     ) -> Result<(Vec<u8>, Vec<u8>), DecryptionError> {
         let mut value = [0u8; 48];
-        rand::rng().fill(&mut value[32..]);
+        random(&mut value[32..])?;
 
         let validation_salt = &value[32..][..8];
         let hashed = self.compute_hash(password, validation_salt, user_key)?;
@@ -829,10 +772,10 @@ impl PasswordAlgorithm {
         // Compute the 32-byte hash using algorithm 2.B with an input string consisting of the
         // UTF-8 password concatenated with the key salt.
         let key_salt = &value[40..][..8];
-        let key = aes256_key(&self.compute_hash(password, key_salt, user_key)?);
+        let key = self.compute_hash(password, key_salt, user_key)?;
 
         let mut encrypted = file_encryption_key.to_vec();
-        aes256_cbc(&mut encrypted, key, true);
+        aes_cbc(&key, &ZERO_IV, &mut encrypted, Direction::Encrypt)?;
 
         Ok((value.to_vec(), encrypted))
     }
@@ -857,12 +800,11 @@ impl PasswordAlgorithm {
         bytes[9..][..3].copy_from_slice(b"adb");
 
         // Set bytes 12-15 to 4 bytes of random data, which will be ignored.
-        let mut rng = rand::rng();
-        rng.fill(&mut bytes[12..][..4]);
+        random(&mut bytes[12..][..4])?;
 
         // Encrypt the 16-byte block using AES-256 in ECB mode with an initialization vector of
         // zero, using the file encryption key as the key.
-        aes256_ecb(&mut bytes, aes256_key(file_encryption_key), true);
+        aes256_ecb(file_encryption_key, &mut bytes, Direction::Encrypt)?;
 
         // The result (16 bytes) is stored as the Perms string, and checked for validity when the
         // file is opened.
@@ -919,7 +861,7 @@ impl PasswordAlgorithm {
         // of zero and the file encryption key as the key.
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(&self.permission_encrypted);
-        aes256_ecb(&mut bytes, aes256_key(file_encryption_key), false);
+        aes256_ecb(file_encryption_key, &mut bytes, Direction::Decrypt)?;
 
         // Verify that bytes 9-11 of the result are the characters "a", "d", "b".
         if &bytes[9..][..3] != b"adb" {

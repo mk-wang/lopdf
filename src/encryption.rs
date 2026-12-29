@@ -1,12 +1,10 @@
 mod algorithms;
+mod cipher;
 pub mod crypt_filters;
-mod pkcs5;
-mod rc4;
 
 use crate::{Dictionary, Document, Error, Object, ObjectId};
 use bitflags::bitflags;
 use crypt_filters::*;
-use rand::RngExt as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -62,6 +60,8 @@ pub enum DecryptionError {
     StringPrep(#[from] stringprep::Error),
     #[error("invalid padding encountered when decrypting, key might be incorrect")]
     Padding,
+    #[error("the platform cipher or random number generator failed")]
+    PlatformCrypto,
 }
 
 bitflags! {
@@ -524,7 +524,7 @@ impl EncryptionState {
     /// Unlike [`EncryptionVersion::V4`], this preserves the password byte sequences exactly:
     /// it neither interprets them as UTF-8 nor applies PDFDocEncoding conversion.
     pub fn aes128_r4_raw(document: &mut Document, owner_password: &[u8], user_password: &[u8]) -> Result<Self, Error> {
-        ensure_encryption_file_identifier(document);
+        ensure_encryption_file_identifier(document)?;
         let permissions = Permissions::all().correct_bits();
         let mut algorithm = PasswordAlgorithm {
             encrypt_metadata: true,
@@ -572,7 +572,7 @@ impl EncryptionState {
             ..Default::default()
         };
         let mut file_encryption_key = [0_u8; 32];
-        rand::rng().fill(&mut file_encryption_key);
+        cipher::random(&mut file_encryption_key)?;
 
         let result = (|| {
             let (user_value, user_encrypted) =
@@ -807,13 +807,13 @@ impl EncryptionState {
     }
 }
 
-fn ensure_encryption_file_identifier(document: &mut Document) {
+fn ensure_encryption_file_identifier(document: &mut Document) -> Result<(), DecryptionError> {
     if document.trailer.has(b"ID") {
-        return;
+        return Ok(());
     }
 
     let mut identifier = [0_u8; 16];
-    rand::rng().fill(&mut identifier);
+    cipher::random(&mut identifier)?;
     document.trailer.set(
         b"ID",
         Object::Array(vec![
@@ -822,9 +822,10 @@ fn ensure_encryption_file_identifier(document: &mut Document) {
         ]),
     );
     identifier.fill(0);
+    Ok(())
 }
 
-/// Which way a crypt filter is applied to an object's payload.
+/// Which way a cipher or crypt filter is applied.
 #[derive(Clone, Copy)]
 enum Direction {
     Encrypt,
@@ -964,7 +965,7 @@ pub fn decrypt_object(state: &EncryptionState, obj_id: ObjectId, obj: &mut Objec
 
 #[cfg(test)]
 mod tests {
-    use super::rc4::Rc4;
+    use super::cipher::rc4;
     use crate::creator::tests::create_document;
     use crate::encryption::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
     use crate::{EncryptionState, EncryptionVersion, Permissions};
@@ -992,9 +993,8 @@ mod tests {
                 cipher_bytes.push(u8::from_str_radix(std::str::from_utf8(hex_pair).unwrap(), 16).unwrap());
             }
 
-            let decryptor = Rc4::new(key);
-            let decrypted = decryptor.decrypt(&cipher_bytes);
-            assert_eq!(plain.as_bytes(), &decrypted[..]);
+            rc4(key.as_ref(), &mut cipher_bytes).unwrap();
+            assert_eq!(plain.as_bytes(), &cipher_bytes[..]);
         }
     }
 

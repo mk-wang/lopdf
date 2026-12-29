@@ -1,16 +1,7 @@
-use super::DecryptionError;
-use super::pkcs5::Pkcs5;
-use super::rc4::Rc4;
+use super::cipher::{aes_cbc, random, rc4};
+use super::{DecryptionError, Direction};
 use crate::ObjectId;
-use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use md5::{Digest as _, Md5};
-use rand::RngExt as _;
-
-type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
-type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
-
-type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
-type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 
 pub trait CryptFilter: std::fmt::Debug + Send + Sync {
     fn method(&self) -> &[u8];
@@ -71,21 +62,64 @@ impl CryptFilter for Rc4CryptFilter {
     }
 
     fn encrypt(&self, key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, DecryptionError> {
-        Ok(Rc4::new(key).encrypt(plaintext))
+        let mut data = plaintext.to_vec();
+        rc4(key, &mut data)?;
+        Ok(data)
     }
 
     fn decrypt(&self, key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, DecryptionError> {
-        Ok(Rc4::new(key).decrypt(ciphertext))
+        self.encrypt(key, ciphertext)
     }
 }
 
-/// AES-CBC with PKCS#5 padding (RFC 2898) under a key of the width the named
-/// cipher takes. `Aes128CryptFilter` and `Aes256CryptFilter` agree on the
-/// whole CBC envelope and differ only in key size and cipher, so it is
-/// generated; `compute_key` stays per-filter because the two derive the key
-/// differently (Algorithms 1 and 2.B respectively).
+/// Prefix a random IV to the AES-CBC ciphertext of `plaintext` with PKCS#5 padding (RFC 2898).
+fn aes_encrypt(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, DecryptionError> {
+    // Whole blocks still gain a full block of padding.
+    let padding = 16 - plaintext.len() % 16;
+    let mut iv = [0u8; 16];
+    random(&mut iv)?;
+
+    let mut data = Vec::with_capacity(16 + plaintext.len() + padding);
+    data.extend_from_slice(&iv);
+    data.extend_from_slice(plaintext);
+    data.resize(data.len() + padding, padding as u8);
+
+    aes_cbc(key, &iv, &mut data[16..], Direction::Encrypt)?;
+    Ok(data)
+}
+
+/// Reverse [`aes_encrypt`], rejecting padding that is not exactly PKCS#5.
+fn aes_decrypt(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, DecryptionError> {
+    if !ciphertext.len().is_multiple_of(16) {
+        return Err(DecryptionError::InvalidCipherTextLength);
+    }
+
+    // There is nothing to decrypt if the ciphertext is empty or only contains the IV.
+    let Some((iv, body)) = ciphertext.split_first_chunk::<16>() else {
+        return Ok(vec![]);
+    };
+    if body.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut data = body.to_vec();
+    aes_cbc(key, iv, &mut data, Direction::Decrypt)?;
+
+    let padding = data[data.len() - 1];
+    let length = data.len() - (padding as usize).min(16);
+    if !(1..=16).contains(&padding) || data[length..].iter().any(|&byte| byte != padding) {
+        return Err(DecryptionError::Padding);
+    }
+    data.truncate(length);
+    Ok(data)
+}
+
+/// `Aes128CryptFilter` and `Aes256CryptFilter` share the whole CBC envelope and
+/// differ only in key size, so they are generated; `compute_key` stays
+/// per-filter because the two derive the key differently (Algorithms 1 and 2.B
+/// respectively).
 macro_rules! aes_cbc_crypt_filter {
-    ($name:ident, $method:literal, $key_len:literal, $enc:ty, $dec:ty, $compute_key:expr) => {
+    ($name:ident, $method:literal, $key_len:literal, $compute_key:expr) => {
         #[derive(Clone, Copy, Debug)]
         pub struct $name;
 
@@ -100,54 +134,12 @@ macro_rules! aes_cbc_crypt_filter {
 
             fn encrypt(&self, key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, DecryptionError> {
                 let key: &[u8; $key_len] = key.try_into().map_err(|_| DecryptionError::InvalidKeyLength)?;
-
-                // The ciphertext needs to be a multiple of 16 bytes to include the padding.
-                let ciphertext_len = (plaintext.len() + 16) / 16 * 16;
-
-                // Allocate sufficient bytes for the initialization vector, the ciphertext and the padding
-                // combined.
-                let mut ciphertext = Vec::with_capacity(16 + ciphertext_len);
-
-                // Generate random numbers to populate the initialization vector.
-                let mut rng = rand::rng();
-                let mut iv = [0u8; 16];
-                rng.fill(&mut iv);
-
-                // Combine the IV and the plaintext.
-                ciphertext.extend_from_slice(&iv);
-                ciphertext.extend_from_slice(plaintext);
-                ciphertext.resize(16 + ciphertext_len, 0);
-
-                <$enc>::new(key.into(), &iv.into())
-                    .encrypt_padded::<Pkcs5>(&mut ciphertext[16..], plaintext.len())
-                    // Padding errors should not occur when encrypting, but avoid causing a panic.
-                    .map_err(|_| DecryptionError::Padding)?;
-
-                Ok(ciphertext)
+                aes_encrypt(key, plaintext)
             }
 
             fn decrypt(&self, key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, DecryptionError> {
                 let key: &[u8; $key_len] = key.try_into().map_err(|_| DecryptionError::InvalidKeyLength)?;
-
-                // Ensure that the ciphertext length is a multiple of 16 bytes.
-                if !ciphertext.len().is_multiple_of(16) {
-                    return Err(DecryptionError::InvalidCipherTextLength);
-                }
-
-                // There is nothing to decrypt if the ciphertext is empty or only contains the IV.
-                if ciphertext.is_empty() || ciphertext.len() == 16 {
-                    return Ok(vec![]);
-                }
-
-                let mut iv = [0x00u8; 16];
-                iv.copy_from_slice(&ciphertext[..16]);
-
-                let data = &mut ciphertext[16..].to_vec();
-
-                Ok(<$dec>::new(key.into(), &iv.into())
-                    .decrypt_padded::<Pkcs5>(data)
-                    .map_err(|_| DecryptionError::Padding)?
-                    .to_vec())
+                aes_decrypt(key, ciphertext)
             }
         }
     };
@@ -171,19 +163,5 @@ fn aes256_compute_key(key: &[u8], _obj_id: ObjectId) -> Result<Vec<u8>, Decrypti
     Ok(key.to_vec())
 }
 
-aes_cbc_crypt_filter!(
-    Aes128CryptFilter,
-    b"AESV2",
-    16,
-    Aes128CbcEnc,
-    Aes128CbcDec,
-    aes128_compute_key
-);
-aes_cbc_crypt_filter!(
-    Aes256CryptFilter,
-    b"AESV3",
-    32,
-    Aes256CbcEnc,
-    Aes256CbcDec,
-    aes256_compute_key
-);
+aes_cbc_crypt_filter!(Aes128CryptFilter, b"AESV2", 16, aes128_compute_key);
+aes_cbc_crypt_filter!(Aes256CryptFilter, b"AESV3", 32, aes256_compute_key);
