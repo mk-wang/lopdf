@@ -1,7 +1,7 @@
 use log::{error, warn};
 use parking_lot::Mutex;
 use std::cmp;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::TryInto;
 #[cfg(not(feature = "async"))]
 use std::fs::File;
@@ -21,7 +21,8 @@ use tokio::pin;
 
 use crate::common_data_structures;
 use crate::encryption::{self, EncryptionState, PasswordAlgorithm};
-use crate::error::{ParseError, XrefError};
+use crate::error::{DecompressError, ParseError, XrefError};
+use crate::linearization::Linearization;
 use crate::load_options::{FilterFunc, LoadOptions};
 use crate::object::DecompressionBudget;
 use crate::object_stream::ObjectStream;
@@ -368,20 +369,25 @@ pub struct Reader<'a> {
     pub strict: bool,                             // Reject non-conforming PDFs when true
     /// Maximum decompressed size, in bytes, allowed for any single stream
     /// (object streams and cross-reference streams) decoded during loading.
-    /// `None` (the default) applies no limit; set it to guard against
-    /// decompression bombs. See [`crate::LoadOptions`] and
-    /// [`crate::LoadOptions::max_total_decompressed_size`] for the aggregate
-    /// per-load bound.
+    /// Defaults to [`crate::DEFAULT_MAX_DECOMPRESSED_SIZE`]; `None` applies no
+    /// limit. See [`crate::LoadOptions`] for the aggregate per-load bound.
     pub max_decompressed_size: Option<usize>,
     /// Aggregate decompressed-byte budget shared by every object stream and
     /// cross-reference stream decoded during this load. `None` disables it.
     /// See [`crate::LoadOptions::max_total_decompressed_size`].
     pub(crate) decompression_budget: Option<DecompressionBudget>,
+    /// Rebuild the cross-reference table by scanning before reading it as written. See
+    /// [`LoadOptions::force_reconstruct`].
+    pub force_reconstruct: bool,
     /// Sorted unique byte offsets of every `XrefEntry::Normal` entry in the
     /// final cross-reference table. Built once when the table is complete so
     /// object-boundary lookups can binary-search the successor offset instead
     /// of scanning all xref entries on each call.
     normal_offsets: Vec<usize>,
+    /// Objects whose free entry in the final cross-reference table comes from a section whose
+    /// `/XRefStm` could not be read. Such an entry may be a placeholder for an object in an object
+    /// stream, so it does not keep that object out of its object stream.
+    free_without_xref_stream: BTreeSet<u32>,
     /// Object streams decoded while resolving compressed objects, keyed by
     /// container number; `None` records one that failed to decode. Without it
     /// every indirect `/Length` stored in an object stream re-reads and
@@ -392,6 +398,14 @@ pub struct Reader<'a> {
     /// (`Some(true)`) whatever the document's size.
     #[cfg(all(test, feature = "rayon"))]
     parallel: Option<bool>,
+}
+
+/// The objects that `xref` lists as free.
+fn free_ids(xref: &Xref) -> impl Iterator<Item = u32> + '_ {
+    xref.entries
+        .iter()
+        .filter(|(_, entry)| matches!(entry, XrefEntry::Free | XrefEntry::UnusableFree))
+        .map(|(&id, _)| id)
 }
 
 /// With the `rayon` feature, a document with fewer cross-reference entries
@@ -417,8 +431,17 @@ pub const MAX_NESTING_DEPTH: usize = 100;
 const MAX_RECONSTRUCTED_OBJECTS: usize = 1_000_000;
 
 /// Cap on how many trailing `trailer` dictionaries, and then cross-reference
-/// streams, are inspected for a `/Root`.
+/// streams and catalogs, are inspected for a `/Root`.
 const MAX_TRAILER_CANDIDATES: usize = 16;
+
+const UNREADABLE_PAGE_TREE: &str = "the catalog or the root of the page tree did not load; \
+     rebuilt the cross-reference table by scanning for indirect objects";
+
+enum PageTreeStatus {
+    Readable,
+    UnreadableReference,
+    MissingReference,
+}
 
 /// PDF metadata extracted without loading the entire document.
 /// This is useful for quickly getting basic information about large PDFs.
@@ -440,6 +463,10 @@ pub struct PdfMetadata {
     pub creation_date: Option<String>,
     /// Document modification date (PDF date format: D:YYYYMMDDHHmmSSOHH'mm')
     pub modification_date: Option<String>,
+    /// Whether the document has been modified to include trapping information: `True`,
+    /// `False` or `Unknown`. The value is a name in the Info dictionary; a text string,
+    /// which some producers write instead, is decoded as the other fields are.
+    pub trapped: Option<String>,
     /// Custom Info dictionary entries that are not part of the standard set above.
     ///
     /// Producers commonly use the Info dictionary to attach application-specific
@@ -472,6 +499,7 @@ struct InfoMetadata {
     producer: Option<String>,
     creation_date: Option<String>,
     modification_date: Option<String>,
+    trapped: Option<String>,
     custom: HashMap<Vec<u8>, Object>,
 }
 
@@ -486,6 +514,7 @@ impl InfoMetadata {
             producer: None,
             creation_date: None,
             modification_date: None,
+            trapped: None,
             custom: HashMap::new(),
         }
     }
@@ -507,7 +536,8 @@ const STANDARD_INFO_KEYS: &[&[u8]] = &[
 ];
 
 impl<'a> Reader<'a> {
-    /// A reader with the default load options: no password, lenient, unlimited.
+    /// A reader with the default load options: no password, lenient, and the
+    /// default decompression bound.
     ///
     /// This deliberately defers to `LoadOptions::default()`, so a field added
     /// there later is picked up here rather than silently reset to a stale
@@ -536,7 +566,9 @@ impl<'a> Reader<'a> {
             strict: options.strict,
             max_decompressed_size: options.max_decompressed_size,
             decompression_budget: options.max_total_decompressed_size.map(DecompressionBudget::new),
+            force_reconstruct: options.force_reconstruct,
             normal_offsets: Vec::new(),
+            free_without_xref_stream: BTreeSet::new(),
             object_streams: Mutex::default(),
             #[cfg(all(test, feature = "rayon"))]
             parallel: None,
@@ -548,12 +580,46 @@ impl<'a> Reader<'a> {
     ///
     /// For encrypted PDFs, use `Document::load_metadata_with_password()` instead.
     pub fn read_metadata(mut self) -> Result<PdfMetadata> {
+        let metadata = self.read_metadata_once()?;
+        if self.should_rebuild(metadata.xref_recovery)
+            && matches!(self.metadata_page_tree_status()?, PageTreeStatus::UnreadableReference)
+        {
+            let mut rebuilt = self.reconstruction_reader();
+            match rebuilt.read_metadata_once() {
+                Ok(metadata)
+                    if metadata.xref_recovery == Some(XrefRecovery::Reconstructed)
+                        && matches!(rebuilt.metadata_page_tree_status()?, PageTreeStatus::Readable) =>
+                {
+                    warn!("{UNREADABLE_PAGE_TREE}");
+                    return Ok(metadata);
+                }
+                Err(err @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(err),
+                _ => {}
+            }
+        }
+        Ok(metadata)
+    }
+
+    fn reconstruction_reader(&mut self) -> Reader<'a> {
+        let mut reader = Reader::with_options(self.buffer, LoadOptions {
+            password: self.password.take(),
+            max_decompressed_size: self.max_decompressed_size,
+            force_reconstruct: true,
+            ..LoadOptions::default()
+        });
+        reader.raw_password = self.raw_password;
+        // The retry belongs to this load; it must not start a fresh decompression budget.
+        reader.decompression_budget = self.decompression_budget.take();
+        reader
+    }
+
+    fn read_metadata_once(&mut self) -> Result<PdfMetadata> {
         let offset = self.buffer.windows(5).position(|w| w == b"%PDF-").unwrap_or(0);
         self.buffer = &self.buffer[offset..];
 
         let version = parser::header(self.buffer, self.strict).ok_or(ParseError::InvalidFileHeader)?;
 
-        let (xref, trailer) = self.resolve_or_reconstruct_xref()?;
+        let (xref, trailer) = self.load_xref_and_trailer()?;
 
         self.document.max_id = xref.size.checked_sub(1).ok_or(ParseError::InvalidXref)?;
         self.set_reference_table(xref);
@@ -593,6 +659,7 @@ impl<'a> Reader<'a> {
             producer: info_metadata.producer,
             creation_date: info_metadata.creation_date,
             modification_date: info_metadata.modification_date,
+            trapped: info_metadata.trapped,
             custom: info_metadata.custom,
             page_count,
             version,
@@ -640,6 +707,7 @@ impl<'a> Reader<'a> {
             producer: Self::extract_string_field(info_dict, b"Producer"),
             creation_date: Self::extract_string_field(info_dict, b"CreationDate"),
             modification_date: Self::extract_string_field(info_dict, b"ModDate"),
+            trapped: Self::extract_trapped_field(info_dict),
             custom,
         })
     }
@@ -651,6 +719,14 @@ impl<'a> Reader<'a> {
                 _ => None,
             },
             Err(_) => None,
+        }
+    }
+
+    /// `/Trapped` is a name, unlike the other standard fields; accept a text string too.
+    fn extract_trapped_field(dict: &Dictionary) -> Option<String> {
+        match dict.get(b"Trapped") {
+            Ok(Object::Name(name)) => String::from_utf8(name.clone()).ok(),
+            _ => Self::extract_string_field(dict, b"Trapped"),
         }
     }
 
@@ -748,8 +824,7 @@ impl<'a> Reader<'a> {
             self.document.binary_mark = binary_mark;
         }
 
-        // Fall back to reconstruction only after all standard resolution fails.
-        let (xref, trailer) = self.resolve_or_reconstruct_xref()?;
+        let (xref, trailer) = self.load_xref_and_trailer()?;
 
         self.document.version = version;
         self.document.max_id = xref.size.checked_sub(1).ok_or(ParseError::InvalidXref)?;
@@ -778,61 +853,85 @@ impl<'a> Reader<'a> {
         if let Some(&max_loaded_id) = self.document.objects.keys().next_back() {
             self.document.max_id = self.document.max_id.max(max_loaded_id.0);
         }
+        self.document.linearization = self.read_linearization();
+
+        // A filter may drop the page tree on purpose, so only rebuild for an unfiltered load.
+        if filter_func.is_none()
+            && self.should_rebuild(self.document.xref_recovery)
+            && matches!(Self::loaded_page_tree_status(&self.document)?, PageTreeStatus::UnreadableReference)
+        {
+            match self.reconstruction_reader().read(None) {
+                Ok(rebuilt)
+                    if rebuilt.xref_recovery == Some(XrefRecovery::Reconstructed)
+                        && matches!(Self::loaded_page_tree_status(&rebuilt)?, PageTreeStatus::Readable) =>
+                {
+                    warn!("{UNREADABLE_PAGE_TREE}");
+                    return Ok(rebuilt);
+                }
+                Err(err @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(err),
+                _ => {}
+            }
+        }
 
         Ok(self.document)
     }
 
-    /// Merge the newest cross-reference section with all older revisions.
-    ///
-    /// A hybrid-reference companion (`/XRefStm`) belongs to the trailer of the
-    /// section just read. Its own `/Prev` is intentionally ignored; only the
-    /// enclosing trailer advances the revision chain.
+    /// Apply each hybrid companion to its own section before merging older sections.
     fn resolve_xref_chain(
-        &mut self, xref_start: usize, mut xref: Xref, mut trailer: Dictionary,
+        &mut self, xref_start: usize, xref: Xref, trailer: Dictionary,
     ) -> Result<(Xref, Dictionary)> {
+        self.free_without_xref_stream.clear();
         let mut seen_offsets = HashSet::from([xref_start]);
-        let mut revision_trailer = trailer.clone();
-
+        let mut sections = 1;
+        let mut combined: Option<Xref> = None;
+        let mut revision = (xref, trailer);
+        let mut latest_trailer = None;
         loop {
-            if let Some(xref_stream_start) = self.trailer_xref_offset(&revision_trailer, b"XRefStm", true)? {
-                if seen_offsets.insert(xref_stream_start) {
-                    match self.xref_and_trailer_at(xref_stream_start) {
-                        // The table is authoritative; its companion supplies compressed and omitted objects.
-                        Ok((_, hybrid_xref, _)) => xref.merge(hybrid_xref),
-                        Err(err)
-                            if !self.strict
-                                && !matches!(
-                                    err,
-                                    Error::Decompress(crate::DecompressError::MemoryLimitExceeded { .. })
-                                ) =>
-                        {
-                            warn!("ignoring unreadable cross-reference stream at {xref_stream_start}: {err}");
+            let (mut xref, mut trailer) = revision;
+            if let Some(start) = self.trailer_xref_offset(&trailer, b"XRefStm", true)? {
+                if seen_offsets.insert(start) {
+                    match self.xref_and_trailer_at(start) {
+                        Ok((actual_start, stream, _)) => {
+                            seen_offsets.insert(actual_start);
+                            xref.merge_hybrid(stream);
+                        }
+                        Err(err) if !self.strict && !matches!(err, Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
+                            warn!("ignoring unreadable cross-reference stream at {start}: {err}");
+                            self.free_without_xref_stream.extend(free_ids(&xref).filter(|id| {
+                                combined.as_ref().is_none_or(|xref| !xref.entries.contains_key(id))
+                            }));
                         }
                         Err(err) => return Err(err),
                     }
                 } else {
-                    warn!("Ignoring a cyclic or duplicate XRefStm offset {xref_stream_start}.");
+                    warn!("Ignoring a cyclic or duplicate XRefStm offset {start}.");
                 }
             }
-
-            let Some(prev_start) = self.trailer_xref_offset(&revision_trailer, b"Prev", false)? else {
-                break;
-            };
-            if !seen_offsets.insert(prev_start) {
-                warn!("Ignoring a cyclic or duplicate Prev xref offset {prev_start}.");
+            let prev = self.trailer_xref_offset(&trailer, b"Prev", false)?;
+            match &mut combined {
+                Some(combined) => combined.merge(xref),
+                None => {
+                    combined = Some(xref);
+                    trailer.remove(b"Prev");
+                    trailer.remove(b"XRefStm");
+                    latest_trailer = Some(trailer);
+                }
+            }
+            let Some(prev) = prev else { break };
+            if !seen_offsets.insert(prev) {
+                warn!("Ignoring a cyclic or duplicate Prev xref offset {prev}.");
                 break;
             }
-
-            let (_, previous_xref, previous_trailer) = self.xref_and_trailer_at(prev_start)?;
-            xref.merge(previous_xref);
-            revision_trailer = previous_trailer;
+            let (actual_start, xref, trailer) = self.xref_and_trailer_at(prev)?;
+            if actual_start != prev && !seen_offsets.insert(actual_start) {
+                break;
+            }
+            revision = (xref, trailer);
+            sections += 1;
         }
-
-        // These offsets are source-file provenance, not part of a canonical
-        // full rewrite. Keeping either would make a subsequent save point into
-        // the old file.
-        trailer.remove(b"Prev");
-        trailer.remove(b"XRefStm");
+        let mut xref = combined.expect("the newest xref section was merged");
+        let trailer = latest_trailer.expect("the newest xref section had a trailer");
+        self.document.xref_section_count = sections;
 
         let xref_entry_count = xref.max_id().checked_add(1).ok_or(ParseError::InvalidXref)?;
         if xref.size != xref_entry_count {
@@ -919,6 +1018,9 @@ impl<'a> Reader<'a> {
         }
 
         warn!("xref entry for object {number} failed validation ({error}); rebuilding the cross-reference table once.");
+        if let Some((xref, trailer)) = self.reconstruct_xref_and_trailer()? {
+            return self.install_repaired_xref(xref, trailer);
+        }
         let original_xref = std::mem::replace(
             &mut self.document.reference_table,
             Xref::new(0, XrefType::CrossReferenceTable),
@@ -935,6 +1037,13 @@ impl<'a> Reader<'a> {
             }
         };
         let (xref, trailer) = self.resolve_xref_chain(0, xref, trailer)?;
+        self.document.xref_start = 0;
+        self.document.xref_recovery = Some(XrefRecovery::Reconstructed);
+        self.document.xref_section_count = 0;
+        self.install_repaired_xref(xref, trailer)
+    }
+
+    fn install_repaired_xref(&mut self, xref: Xref, trailer: Dictionary) -> Result<()> {
         self.document.max_id = xref.size.checked_sub(1).ok_or(ParseError::InvalidXref)?;
         // The rebuilt table replaces every offset, so the sorted offset index the
         // object-boundary lookups use must be rebuilt with it.
@@ -942,6 +1051,7 @@ impl<'a> Reader<'a> {
         self.document.trailer = trailer;
         self.document.objects.clear();
         self.raw_objects.clear();
+        self.object_streams.get_mut().clear();
         Ok(())
     }
 
@@ -1006,7 +1116,59 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn load_encrypted_document(&mut self, _filter_func: Option<FilterFunc>) -> Result<()> {
+    /// Whether a load whose cross-reference data was read as described by `recovery` may be
+    /// repeated with the table rebuilt. Resolution trusts the cross-reference data it reads, and
+    /// in a file that lost or gained bytes that data can point past the objects it names, so the
+    /// catalog or the root of the page tree does not load although the objects are all there.
+    ///
+    /// An encrypted document that waits for its password has no objects to load yet, which is
+    /// not damage.
+    fn should_rebuild(&self, recovery: Option<XrefRecovery>) -> bool {
+        let needs_password = self.document.trailer.has(b"Encrypt") && self.encryption_state.is_none();
+        !self.strict && !self.force_reconstruct && !needs_password && recovery != Some(XrefRecovery::Reconstructed)
+    }
+
+    fn loaded_page_tree_status(document: &Document) -> Result<PageTreeStatus> {
+        Self::page_tree_status(&document.trailer, |id| document.get_object(id))
+    }
+
+    fn metadata_page_tree_status(&self) -> Result<PageTreeStatus> {
+        Self::page_tree_status(&self.document.trailer, |id| self.get_object(id, &mut HashSet::new()))
+    }
+
+    /// A missing link does not name an object that a rebuilt xref could recover. Retrying in
+    /// this case would only decode the same streams again against the same per-load budget.
+    fn page_tree_status<T: std::borrow::Borrow<Object>>(
+        trailer: &Dictionary, lookup: impl Fn(ObjectId) -> Result<T>,
+    ) -> Result<PageTreeStatus> {
+        use PageTreeStatus::{MissingReference, Readable, UnreadableReference};
+
+        fn follow<T: std::borrow::Borrow<Object>>(
+            dictionary: &Dictionary, field: &[u8], remaining: &[&[u8]], lookup: &impl Fn(ObjectId) -> Result<T>,
+        ) -> Result<PageTreeStatus> {
+            let Ok(link) = dictionary.get(field) else { return Ok(MissingReference) };
+            let resolved;
+            let (target, invalid) = if let Object::Reference(id) = link {
+                resolved = match lookup(*id) {
+                    Ok(target) => target,
+                    Err(err @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(err),
+                    Err(_) => return Ok(UnreadableReference),
+                };
+                (resolved.borrow(), UnreadableReference)
+            } else {
+                (link, MissingReference)
+            };
+            match (target, remaining) {
+                (Object::Dictionary(next), [field, rest @ ..]) => follow(next, field, rest, lookup),
+                (Object::Array(_), []) => Ok(Readable),
+                _ => Ok(invalid),
+            }
+        }
+
+        follow(trailer, b"Root", &[b"Pages", b"Kids"], &lookup)
+    }
+
+    fn load_encrypted_document(&mut self, filter_func: Option<FilterFunc>) -> Result<()> {
         // First, extract all raw object bytes without parsing
         let entries: Vec<_> = self
             .document
@@ -1017,10 +1179,11 @@ impl<'a> Reader<'a> {
             .collect();
 
         let mut object_streams = Vec::new();
+        let mut seen_offsets = HashSet::new();
 
         for (obj_num, entry) in entries {
             match entry {
-                XrefEntry::Normal { offset, .. } => {
+                XrefEntry::Normal { offset, .. } if seen_offsets.insert(offset) => {
                     if let Ok((obj_id, raw_bytes)) = self.extract_raw_object(offset as usize) {
                         self.raw_objects.insert(obj_id, raw_bytes);
                     }
@@ -1029,9 +1192,7 @@ impl<'a> Reader<'a> {
                     // Store compressed object info for later processing
                     object_streams.push((obj_num, container, index));
                 }
-                XrefEntry::Free | XrefEntry::UnusableFree => {
-                    // Skip free entries
-                }
+                XrefEntry::Normal { .. } | XrefEntry::Free | XrefEntry::UnusableFree => {}
             }
         }
 
@@ -1049,17 +1210,28 @@ impl<'a> Reader<'a> {
                 .ok()
                 .and_then(|o| o.as_reference().ok());
 
-            for (obj_id, raw_bytes) in &self.raw_objects {
+            // Each raw copy is parsed once, so release it as soon as it has been parsed instead of
+            // holding a second copy of every object until loading ends.
+            let raw_objects = std::mem::take(&mut self.raw_objects);
+            for (obj_id, raw_bytes) in raw_objects {
                 if let Some(enc_ref) = encrypt_ref
-                    && *obj_id == enc_ref
+                    && obj_id == enc_ref
                 {
                     continue;
                 }
 
-                if let Ok((id, mut obj)) = self.parse_raw_object(raw_bytes) {
+                if let Ok((id, mut obj)) = self.parse_raw_object(&raw_bytes) {
+                    drop(raw_bytes);
                     // Keep the partial object, but do not drop the error silently.
-                    if let Err(error) = encryption::decrypt_object(state, *obj_id, &mut obj) {
+                    if let Err(error) = encryption::decrypt_object(state, obj_id, &mut obj) {
                         log::warn!("object {obj_id:?} could not be fully decrypted: {error}");
+                    }
+
+                    // Apply the load filter to the decrypted object, as `load_objects_raw` does.
+                    if let Some(filter_func) = filter_func
+                        && filter_func(id, &mut obj).is_none()
+                    {
+                        continue;
                     }
 
                     self.document.objects.insert(id, obj);
@@ -1088,15 +1260,28 @@ impl<'a> Reader<'a> {
                             for (obj_num, _index) in objects_in_stream {
                                 let obj_id = (obj_num, 0);
                                 if let Some(obj) = object_stream.objects.get(&obj_id) {
-                                    self.document.objects.insert(obj_id, obj.clone());
+                                    let mut obj = obj.clone();
+                                    if let Some(filter_func) = filter_func {
+                                        // Object-stream members keep what the filter returns, as
+                                        // in `load_objects_raw`.
+                                        if let Some((id, obj)) = filter_func(obj_id, &mut obj) {
+                                            self.document.objects.insert(id, obj);
+                                        }
+                                    } else {
+                                        self.document.objects.insert(obj_id, obj);
+                                    }
                                 }
                             }
                         }
-                        // Exhausting the aggregate budget is a resource limit,
-                        // not a damaged object stream that lenient recovery may
-                        // drop silently.
-                        Err(err) if self.is_budget_exhausted(&err) => return Err(err),
-                        Err(_e) => {}
+                        Err(error @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            if self.strict {
+                                return Err(error);
+                            }
+                            warn!("Object stream load error for {container_id} 0 R: {error:?}");
+                        }
                     }
                 }
             }
@@ -1144,22 +1329,25 @@ impl<'a> Reader<'a> {
         let object_streams = Mutex::new(vec![]);
 
         // Map each compressed object to its xref container, so stale ObjStm copies (e.g. from
-        // linearization first-page sections) cannot override the correct version.
-        let compressed_obj_containers: BTreeMap<u32, u32> = self
+        // linearization first-page sections) cannot override the correct version. A free entry
+        // maps to no container, so an object deleted by a later update is not recovered from an
+        // object stream either, unless the entry comes from a section whose `/XRefStm` could not
+        // be read, where it may be a placeholder for that object.
+        let compressed_obj_containers: BTreeMap<u32, Option<u32>> = self
             .document
             .reference_table
             .entries
             .iter()
-            .filter_map(|(&id, entry)| {
-                if let XrefEntry::Compressed { container, .. } = entry {
-                    Some((id, *container))
-                } else {
-                    None
+            .filter_map(|(&id, entry)| match entry {
+                XrefEntry::Compressed { container, .. } => Some((id, Some(*container))),
+                XrefEntry::Free | XrefEntry::UnusableFree if !self.free_without_xref_stream.contains(&id) => {
+                    Some((id, None))
                 }
+                XrefEntry::Free | XrefEntry::UnusableFree | XrefEntry::Normal { .. } => None,
             })
             .collect();
 
-        let entries_filter_map = |(&number, entry): (&u32, &XrefEntry)| {
+        let entries_filter_map = |(&number, entry): (&u32, &XrefEntry)| -> Result<Option<(ObjectId, Object)>> {
             if let XrefEntry::Normal { offset, generation } = *entry {
                 // Validate the parsed header against the xref entry. The
                 // preflight above normally catches stale offsets first; this
@@ -1167,8 +1355,11 @@ impl<'a> Reader<'a> {
                 let result = self.read_object(offset as usize, Some((number, generation)), &mut HashSet::new());
                 let (object_id, mut object) = match result {
                     Ok(obj) => obj,
-                    Err(e) => {
-                        if is_encrypted {
+                        Err(e @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(e),
+                        // Aliases cannot cause a second body parse: read_object validates the ID before parsing it.
+                        Err(Error::ObjectIdMismatch) if !self.strict => return Ok(None),
+                        Err(e) => {
+                            if is_encrypted {
                             // Non-fatal even in strict mode: an encrypted object does not
                             // indicate a malformed file.
                             warn!("Skipping encrypted object at offset {}: {:?}", offset, e);
@@ -1193,17 +1384,11 @@ impl<'a> Reader<'a> {
                             self.decompression_budget.as_ref(),
                         ) {
                             Ok(obj_stream) => obj_stream,
-                            // Not an encryption-related loss, so it obeys the same
-                            // strict-mode policy as any other load error — except
-                            // aggregate budget exhaustion, which lenient loading
-                            // must never hide.
+                            // Resource limits apply even when malformed objects may be skipped.
+                            Err(e @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(e),
                             Err(e) => {
                                 error!("Object stream load error for {object_id:?}: {e:?}");
-                                return if self.strict || self.is_budget_exhausted(&e) {
-                                    Err(e)
-                                } else {
-                                    Ok(None)
-                                };
+                                return if self.strict { Err(e) } else { Ok(None) };
                             }
                         };
                         let container_id = object_id.0;
@@ -1215,7 +1400,7 @@ impl<'a> Reader<'a> {
                                 .filter(|((obj_num, _), _)| {
                                     compressed_obj_containers
                                         .get(obj_num)
-                                        .is_none_or(|&c| c == container_id)
+                                        .is_none_or(|&c| c == Some(container_id))
                                 })
                                 .filter_map(|(object_id, mut object)| filter_func(object_id, &mut object))
                                 .collect();
@@ -1224,7 +1409,7 @@ impl<'a> Reader<'a> {
                             object_streams.extend(obj_stream.objects.into_iter().filter(|((obj_num, _), _)| {
                                 compressed_obj_containers
                                     .get(obj_num)
-                                    .is_none_or(|&c| c == container_id)
+                                    .is_none_or(|&c| c == Some(container_id))
                             }));
                         }
                     } else if stream.content.is_empty() && stream.start_position.is_some() {
@@ -1328,8 +1513,8 @@ impl<'a> Reader<'a> {
                 Ok(length) => Ok(length),
                 // s7.3.8.2 requires an integer /Length, but some producers write a real ("42.");
                 // accept one whose value is integral and in range.
-                Err(err) => match obj.as_f32() {
-                    Ok(value) if value.fract() == 0.0 && value >= -(2f32.powi(63)) && value < 2f32.powi(63) => {
+                Err(err) => match obj.as_f64() {
+                    Ok(value) if value.fract() == 0.0 && value >= -(2f64.powi(63)) && value < 2f64.powi(63) => {
                         Ok(value as i64)
                     }
                     _ => Err(err),
@@ -1600,16 +1785,16 @@ impl<'a> Reader<'a> {
     /// points at shifted objects, and failing lets reconstruction find them.
     fn xref_and_trailer_at(&mut self, offset: usize) -> Result<(usize, Xref, Dictionary)> {
         let corrected = self.correct_xref_offset(offset);
-        if corrected != offset
-            && let Ok((xref, trailer)) = parser::xref_and_trailer(&self.buffer[corrected..], self)
-            && self.locates_objects(&xref)
-        {
-            warn!(
-                "Cross-reference offset {} does not point at an xref section; using nearby offset {} instead.",
-                offset, corrected
-            );
-            self.document.xref_recovery = Some(XrefRecovery::OffsetCorrected);
-            return Ok((corrected, xref, trailer));
+        if corrected != offset {
+            match parser::xref_and_trailer(&self.buffer[corrected..], self) {
+                Ok((xref, trailer)) if self.locates_objects(&xref) => {
+                    warn!("Cross-reference offset {offset} does not point at an xref section; using nearby offset {corrected} instead.");
+                    self.document.xref_recovery = Some(XrefRecovery::OffsetCorrected);
+                    return Ok((corrected, xref, trailer));
+                }
+                Err(err @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(err),
+                _ => {}
+            }
         }
         let (xref, trailer) = parser::xref_and_trailer(&self.buffer[offset..], self)?;
         Ok((offset, xref, trailer))
@@ -1643,15 +1828,19 @@ impl<'a> Reader<'a> {
         self.resolve_xref_chain(xref_start, xref, trailer)
     }
 
-    /// Resolve the cross-reference table and trailer, falling back to
-    /// reconstruction only when the recorded xref cannot be used at all.
-    fn resolve_or_reconstruct_xref(&mut self) -> Result<(Xref, Dictionary)> {
+    /// Load the recorded xref chain, or reconstruct its usable entries by scanning.
+    fn load_xref_and_trailer(&mut self) -> Result<(Xref, Dictionary)> {
+        if self.force_reconstruct && let Some(reconstructed) = self.reconstruct_xref_and_trailer()? {
+            warn!("rebuilt the cross-reference table by scanning for indirect objects, as requested");
+            return Ok(reconstructed);
+        }
         match self.resolve_xref_and_trailer() {
             Ok(resolved) => Ok(resolved),
             // A refusal is not a damaged offset: a resource limit or a structurally
             // invalid xref stream must not be reconstructed away.
             Err(err)
                 if self.strict
+                    || self.force_reconstruct
                     || matches!(
                         &err,
                         Error::Decompress(crate::DecompressError::MemoryLimitExceeded { .. })
@@ -1669,10 +1858,14 @@ impl<'a> Reader<'a> {
                 // whose `/Root` cannot be found. Only a file with no `trailer` keyword at
                 // all may fall back to the newest scanned `/Type /Catalog` as the root.
                 if Self::search_substring(self.buffer, b"trailer", 0).is_none()
+                    && !self.has_encryption(&Self::scan_object_markers(self.buffer))
                     && let Ok((xref, trailer)) = self.recover_xref_and_trailer()
                 {
                     warn!("cross-reference resolution failed ({err}); recovered by scanning for indirect objects");
                     self.document.xref_start = 0;
+                    self.document.xref_recovery = Some(XrefRecovery::Reconstructed);
+                    self.document.xref_section_count = 0;
+                    self.free_without_xref_stream.clear();
                     return Ok((xref, trailer));
                 }
                 Err(err)
@@ -1705,10 +1898,12 @@ impl<'a> Reader<'a> {
 
         let mut trailer = match self.find_latest_trailer(&xref) {
             Some((_trailer_pos, trailer)) => trailer,
-            // Files written with cross-reference streams only have no `trailer` keyword.
             None => match self.find_latest_xref_stream(&markers, &mut xref)? {
                 Some(trailer) => trailer,
-                None => return Ok(None),
+                None => match self.find_latest_catalog(&markers, &xref) {
+                    Some(trailer) => trailer,
+                    None => return Ok(None),
+                },
             },
         };
         // As in resolution, drop the links to other cross-reference sections: the rebuilt
@@ -1718,6 +1913,8 @@ impl<'a> Reader<'a> {
         // Zero marks the offset "unknown" so `Document::new_from_prev` omits `/Prev`.
         self.document.xref_start = 0;
         self.document.xref_recovery = Some(XrefRecovery::Reconstructed);
+        self.document.xref_section_count = 0;
+        self.free_without_xref_stream.clear();
 
         warn!(
             "reconstructed cross-reference table with {} objects by scanning for indirect objects",
@@ -1868,6 +2065,23 @@ impl<'a> Reader<'a> {
         (buffer.len() >= end).then_some(end)
     }
 
+    /// Read the linearization parameter dictionary: the first indirect object of the file, when
+    /// its header starts within the first 1024 bytes (ISO 32000-2 Annex F.2.2). The object is
+    /// read where it stands, whatever the cross-reference data says, because an incremental
+    /// update may free or replace it without making the file any less linearized as written.
+    fn read_linearization(&self) -> Option<Linearization> {
+        const FIRST_OBJECT_WINDOW: usize = 1024;
+        let window = &self.buffer[..self.buffer.len().min(FIRST_OBJECT_WINDOW)];
+        let start = (0..window.len()).find(|&position| {
+            window[position].is_ascii_digit()
+                && position > 0
+                && matches!(window[position - 1], b' ' | b'\t' | b'\r' | b'\n')
+                && Self::parse_object_header(&self.buffer[position..]).is_some()
+        })?;
+        let (id, object) = self.read_object(start, None, &mut HashSet::new()).ok()?;
+        Linearization::from_dictionary(id, object.as_dict().ok()?)
+    }
+
     /// Parse an `N G obj` header; the byte after `obj` must end the token.
     fn parse_object_header(input: &[u8]) -> Option<ObjectId> {
         // deliberate: caps at u32/u16 width bound work on pathological padding.
@@ -1973,10 +2187,8 @@ impl<'a> Reader<'a> {
             );
             let (stream_xref, dictionary) = match decoded {
                 Ok(decoded) => decoded,
-                // Exhausting the aggregate budget is a resource limit, so stop
-                // recovering rather than return a table silently missing the
-                // entries this stream declares.
-                Err(err) if self.is_budget_exhausted(&err) => return Err(err),
+                // Recovery must not drop an xref stream because it hit a resource limit.
+                Err(err @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(err),
                 Err(_) => continue,
             };
             for (number, entry) in stream_xref.entries {
@@ -2008,6 +2220,93 @@ impl<'a> Reader<'a> {
         }
         xref.cross_reference_type = XrefType::CrossReferenceStream;
         Ok(Some(trailer))
+    }
+
+    /// A trailer naming the newest scanned catalog as `/Root`, for a file in which no trailer
+    /// survives, as when it was cut off before its last cross-reference section. The catalog
+    /// has to be a top-level object that the rebuilt table resolves to, as it does to the
+    /// newest copy of each object, and its `/Pages` has to resolve to the root of a page tree.
+    /// The trailer has no `/Info` or `/ID`, and without `/Encrypt` and `/ID` an encrypted file
+    /// could not be decrypted, so an encrypted file gets none.
+    fn find_latest_catalog(&self, markers: &[(u32, ObjectId)], xref: &Xref) -> Option<Dictionary> {
+        if self.has_encryption(markers) {
+            return None;
+        }
+        let mut bound = self.buffer.len();
+        for _ in 0..MAX_TRAILER_CANDIDATES {
+            let pos = Reader::search_substring(&self.buffer[..bound], b"/Catalog", 0)?;
+            // As for cross-reference streams, the match lies in the object whose header comes
+            // last before it.
+            let index = markers
+                .partition_point(|&(offset, _)| (offset as usize) < pos)
+                .checked_sub(1)?;
+            let (offset, id) = markers[index];
+            bound = offset as usize;
+            // A newer copy of the object replaced this one.
+            if !matches!(xref.get(id.0), Some(&XrefEntry::Normal { offset: newest, generation })
+                if newest == offset && generation == id.1)
+            {
+                continue;
+            }
+            if let Some(Object::Dictionary(catalog)) = self.read_scanned(markers, xref, id)
+                && catalog.has_type(b"Catalog")
+                && let Ok(pages) = catalog.get(b"Pages").and_then(Object::as_reference)
+                && let Some(Object::Dictionary(root)) = self.read_scanned(markers, xref, pages)
+                && matches!(root.get(b"Kids"), Ok(Object::Array(_) | Object::Reference(_)))
+            {
+                warn!("no trailer survives; using catalog {} {} as /Root", id.0, id.1);
+                return Some(dictionary! { "Root" => Object::Reference(id) });
+            }
+        }
+        None
+    }
+
+    /// The object that the rebuilt table resolves `id` to, read between its header and the
+    /// next one the scan found.
+    fn read_scanned(&self, markers: &[(u32, ObjectId)], xref: &Xref, id: ObjectId) -> Option<Object> {
+        let Some(&XrefEntry::Normal { offset, generation }) = xref.get(id.0) else {
+            return None;
+        };
+        if generation != id.1 {
+            return None;
+        }
+        let index = markers.partition_point(|&(marker, _)| marker < offset);
+        let end = markers
+            .get(index + 1)
+            .map_or(self.buffer.len(), |&(next, _)| next as usize);
+        let (_, object) = self
+            .read_object_to(offset as usize, end, Some(id), &mut HashSet::new())
+            .ok()?;
+        Some(object)
+    }
+
+    /// Whether the file names `/Encrypt` or holds an encryption dictionary. Cutting a file off
+    /// before its trailer takes `/Encrypt` away, but not the dictionary it referenced.
+    fn has_encryption(&self, markers: &[(u32, ObjectId)]) -> bool {
+        if Reader::search_substring(self.buffer, b"/Encrypt", 0).is_some() {
+            return true;
+        }
+        markers.iter().enumerate().any(|(index, &(offset, id))| {
+            let end = markers
+                .get(index + 1)
+                .map_or(self.buffer.len(), |&(next, _)| next as usize);
+            let bytes = &self.buffer[offset as usize..end];
+            // An encryption dictionary names its security handler with `/Filter`, and it is
+            // never a stream; read only the objects that could be one.
+            find_from(bytes, 0, b"/Filter").is_some()
+                && find_from(bytes, 0, b"stream").is_none()
+                && matches!(
+                    self.read_object_to(offset as usize, end, Some(id), &mut HashSet::new()),
+                    Ok((_, Object::Dictionary(dictionary))) if Self::is_encryption_dictionary(&dictionary)
+                )
+        })
+    }
+
+    /// `/O` and `/U` belong to the standard security handler, `/Recipients` to public-key ones,
+    /// and `/CF` to both from version 4.
+    fn is_encryption_dictionary(dictionary: &Dictionary) -> bool {
+        dictionary.get(b"Filter").and_then(Object::as_name).is_ok()
+            && (dictionary.has(b"O") && dictionary.has(b"U") || dictionary.has(b"Recipients") || dictionary.has(b"CF"))
     }
 
     /// Some generators write `startxref` (or trailer `Prev`) values that are
@@ -2745,6 +3044,112 @@ startxref
 
 #[cfg(all(test, not(feature = "async")))]
 #[test]
+fn free_entry_of_incremental_update_deletes_object_in_object_stream() {
+    // Object 3 is stored in object stream 4.
+    let (mut buffer, prev) = hybrid_reference_file();
+    assert!(Document::load_mem(&buffer).unwrap().get_object((3, 0)).is_ok());
+
+    // The update deletes object 3.
+    let xref_pos = buffer.len();
+    buffer.extend_from_slice(
+        format!(
+            "xref
+0 1
+0000000003 65535 f 
+3 1
+0000000000 00001 f 
+trailer
+<< /Size 6 /Root 1 0 R /Prev {prev} >>
+startxref
+{xref_pos}
+%%EOF
+"
+        )
+        .as_bytes(),
+    );
+
+    let loaded = Document::load_mem(&buffer).unwrap();
+    assert!(loaded.get_object((3, 0)).is_err());
+    assert!(!loaded.objects.contains_key(&(3, 0)));
+    // The rest of the object stream still loads.
+    assert!(loaded.get_object((2, 0)).is_ok());
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn unreadable_xref_stream_keeps_objects_its_table_lists_as_free() {
+    // A hybrid-reference table lists object 5, which is stored in object stream 4, as free for
+    // readers without cross-reference streams. Its /XRefStm points at the catalog, so it cannot
+    // be read and the free entry is never replaced.
+    let header = "%PDF-1.5\n";
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n".to_string(),
+        {
+            let content = "5 0 << /Marker (keep) >>";
+            format!(
+                "4 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length {} >>\nstream\n{content}\nendstream\nendobj\n",
+                content.len()
+            )
+        },
+    ];
+    let mut buffer = header.to_string();
+    let mut table = String::from("xref\n0 6\n0000000000 65535 f \n");
+    for object in &objects {
+        table.push_str(&format!("{:010} 00000 n \n", buffer.len()));
+        buffer.push_str(object);
+    }
+    table.push_str("0000000000 65535 f \n");
+    let xref_pos = buffer.len();
+    let catalog = header.len();
+    buffer.push_str(&format!(
+        "{table}trailer\n<< /Size 6 /Root 1 0 R /XRefStm {catalog} >>\nstartxref\n{xref_pos}\n%%EOF\n"
+    ));
+
+    let loaded = Document::load_mem(buffer.as_bytes()).unwrap();
+    assert_eq!(loaded.xref_recovery, None);
+    let marker = loaded.get_object((5, 0)).and_then(Object::as_dict).unwrap();
+    assert_eq!(marker.get(b"Marker").and_then(Object::as_str).ok(), Some(&b"keep"[..]));
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn unreadable_xref_stream_keeps_a_deletion_of_its_section() {
+    // Object 4 is an ordinary object in the first revision.
+    let header = "%PDF-1.5\n";
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n",
+        "4 0 obj\n<< /Marker (old) >>\nendobj\n",
+    ];
+    let mut buffer = header.to_string();
+    let mut table = String::from("xref\n0 5\n0000000000 65535 f \n");
+    for object in objects {
+        table.push_str(&format!("{:010} 00000 n \n", buffer.len()));
+        buffer.push_str(object);
+    }
+    let prev = buffer.len();
+    buffer.push_str(&format!(
+        "{table}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{prev}\n%%EOF\n"
+    ));
+
+    // The update deletes object 4, and its /XRefStm points at the catalog, so it cannot be read.
+    let catalog = header.len();
+    let xref_pos = buffer.len();
+    buffer.push_str(&format!(
+        "xref\n0 1\n0000000004 65535 f \n4 1\n0000000000 00001 f \ntrailer\n<< /Size 5 /Root 1 0 R /Prev {prev} /XRefStm {catalog} >>\nstartxref\n{xref_pos}\n%%EOF\n"
+    ));
+
+    let loaded = Document::load_mem(buffer.as_bytes()).unwrap();
+    assert_eq!(loaded.xref_recovery, None);
+    assert!(loaded.get_object((4, 0)).is_err());
+    assert!(matches!(loaded.reference_table.get(4), Some(XrefEntry::Free)));
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
 fn reads_xref_stream_of_hybrid_reference_file() {
     let (buffer, _) = hybrid_reference_file();
 
@@ -2780,6 +3185,83 @@ startxref
     let loaded = Document::load_mem(&buffer).unwrap();
     assert_eq!(loaded.get_pages().len(), 1);
     assert!(loaded.catalog().unwrap().has(b"Lang"));
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn reads_xref_stream_of_hybrid_reference_file_with_free_table_entries() {
+    // Hybrid-reference files usually list the objects of their object streams as free in
+    // the table, so that readers without cross-reference stream support skip them.
+    let (buffer, xref_pos) = hybrid_reference_file();
+    let (head, table) = buffer.split_at(xref_pos);
+    let table = String::from_utf8(table.to_vec()).unwrap().replacen(
+        " n \ntrailer",
+        &format!(" n \n2 4\n{}trailer", "0000000000 00001 f \n".repeat(4)),
+        1,
+    );
+    assert!(table.contains("2 4\n"));
+    let buffer = [head, table.as_bytes()].concat();
+
+    let loaded = Document::load_mem(&buffer).unwrap();
+    assert_eq!(loaded.xref_recovery, None);
+    assert!(matches!(
+        loaded.reference_table.get(2),
+        Some(XrefEntry::Compressed { .. })
+    ));
+    assert_eq!(loaded.get_pages().len(), 1);
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn free_entry_of_incremental_update_deletes_object() {
+    let header = "%PDF-1.4\n";
+    let obj1 = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+    let obj2 = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+    let obj3 = "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>\nendobj\n";
+    let obj4 = "4 0 obj\n<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] >>\nendobj\n";
+    let o1 = header.len();
+    let o2 = o1 + obj1.len();
+    let o3 = o2 + obj2.len();
+    let o4 = o3 + obj3.len();
+    let prev = o4 + obj4.len();
+    let mut buffer = format!(
+        "{header}{obj1}{obj2}{obj3}{obj4}xref
+0 5
+0000000000 65535 f 
+{o1:010} 00000 n 
+{o2:010} 00000 n 
+{o3:010} 00000 n 
+{o4:010} 00000 n 
+trailer
+<< /Size 5 /Root 1 0 R >>
+startxref
+{prev}
+%%EOF
+"
+    );
+    // The update drops the annotation from the page and deletes object 4.
+    let new3 = buffer.len();
+    buffer.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n");
+    let xref_pos = buffer.len();
+    buffer.push_str(&format!(
+        "xref
+0 1
+0000000000 65535 f 
+3 2
+{new3:010} 00000 n 
+0000000000 00001 f 
+trailer
+<< /Size 5 /Root 1 0 R /Prev {prev} >>
+startxref
+{xref_pos}
+%%EOF
+"
+    ));
+
+    let loaded = Document::load_mem(buffer.as_bytes()).unwrap();
+    assert!(!loaded.get_object((3, 0)).unwrap().as_dict().unwrap().has(b"Annots"));
+    assert!(loaded.get_object((4, 0)).is_err());
+    assert!(!loaded.objects.contains_key(&(4, 0)));
 }
 
 #[cfg(all(test, not(feature = "async")))]

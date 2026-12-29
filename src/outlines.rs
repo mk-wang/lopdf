@@ -15,22 +15,18 @@ impl Document {
         let action = match self.get_dict_in_dict(node, b"A") {
             Ok(a) => a,
             Err(_) => {
-                return self.build_outline_result(node.get(b"Dest")?, node.get(b"Title")?, named_destinations);
+                return self.build_outline_result(
+                    node.get(b"Dest")?,
+                    node.get_deref(b"Title", self)?,
+                    named_destinations,
+                );
             }
         };
         let command = action.get(b"S")?.as_name()?;
         if command != b"GoTo" && command != b"GoToR" {
             return Err(Error::InvalidOutline("Expected GoTo or GoToR".to_string()));
         }
-        let title_obj = node.get(b"Title")?;
-        let title_ref = match title_obj.as_reference() {
-            Ok(o) => o,
-            Err(_) => match title_obj.as_str() {
-                Ok(_) => return self.build_outline_result(action.get(b"D")?, title_obj, named_destinations),
-                Err(err) => return Err(err),
-            },
-        };
-        self.build_outline_result(action.get(b"D")?, self.get_object(title_ref)?, named_destinations)
+        self.build_outline_result(action.get(b"D")?, node.get_deref(b"Title", self)?, named_destinations)
     }
 
     pub fn get_outlines(
@@ -55,17 +51,15 @@ impl Document {
             if let Ok(first) = first {
                 dict_node = first;
             }
-            let mut tree = self.get_dict_in_dict(catalog, b"Dests");
-            if tree.is_err() {
-                let names = self.get_dict_in_dict(catalog, b"Names");
-                if let Ok(names) = names {
-                    let dests = self.get_dict_in_dict(names, b"Dests");
-                    if dests.is_ok() {
-                        tree = dests;
-                    }
-                }
+            // Destinations can be named in the PDF 1.1 /Dests dictionary of the catalog, with
+            // names as keys, and in the /Dests name tree of the /Names dictionary.
+            if let Ok(dests) = self.get_dict_in_dict(catalog, b"Dests") {
+                self.get_dests_dictionary(dests, named_destinations);
             }
-            if let Ok(tree) = tree {
+            if let Ok(tree) = self
+                .get_dict_in_dict(catalog, b"Names")
+                .and_then(|names| self.get_dict_in_dict(names, b"Dests"))
+            {
                 self.get_named_destinations(tree, named_destinations)?;
             }
             node = Some(Object::Dictionary(dict_node.clone()));
@@ -124,12 +118,11 @@ impl Document {
         &self, dest: &Object, title: &Object, named_destinations: &mut IndexMap<Vec<u8>, Destination>,
     ) -> Result<Option<Outline>> {
         let outline = match dest {
-            Object::Array(obj_array) => Outline::Destination(Destination::new(
-                title.to_owned(),
-                obj_array[0].clone(),
-                obj_array[1].clone(),
-            )),
-            Object::String(key, _fmt) => {
+            Object::Array(obj_array) => match obj_array.as_slice() {
+                [page, typ, ..] => Outline::Destination(Destination::new(title.to_owned(), page.clone(), typ.clone())),
+                _ => return Err(Error::InvalidOutline(format!("Destination array too short: {dest:?}"))),
+            },
+            Object::Name(key) | Object::String(key, _) => {
                 if let Some(destination) = named_destinations.get_mut(key) {
                     destination.set(b"Title", title.to_owned());
                     Outline::Destination(destination.clone())

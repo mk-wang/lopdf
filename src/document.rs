@@ -4,7 +4,7 @@ use crate::encryption::crypt_filters::*;
 use crate::encryption::{self, EncryptionState, PasswordAlgorithm};
 use crate::xobject::PdfImage;
 use crate::xref::{Xref, XrefRecovery, XrefType};
-use crate::{DecompressError, Error, ObjectStream, Result, Stream};
+use crate::{DecompressError, Error, Linearization, ObjectStream, Result, Stream};
 use log::debug;
 use std::cmp::max;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -70,6 +70,31 @@ pub struct Document {
     /// The encryption state stores the parameters that were used to decrypt this document if the
     /// document has been decrypted.
     pub encryption_state: Option<EncryptionState>,
+
+    /// The linearization parameter dictionary that the file opens with, or `None` when the file
+    /// is not linearized. Like `xref_start`, this is only set during reading.
+    pub linearization: Option<Linearization>,
+
+    /// How many cross-reference sections the `startxref` and `/Prev` chain of the file holds,
+    /// not counting the cross-reference streams of hybrid-reference sections, or 0 when the
+    /// table was rebuilt by scanning or the document was not read from a file. Like
+    /// `xref_start`, this is only set during reading.
+    pub xref_section_count: usize,
+}
+
+/// The object IDs that a traversal from the trailer reaches, in the order it first meets them.
+#[derive(Default)]
+pub(crate) struct TraversedReferences {
+    pub(crate) order: Vec<ObjectId>,
+    pub(crate) seen: HashSet<ObjectId>,
+}
+
+impl TraversedReferences {
+    fn insert(&mut self, id: ObjectId) {
+        if self.seen.insert(id) {
+            self.order.push(id);
+        }
+    }
 }
 
 impl Document {
@@ -111,7 +136,20 @@ impl Document {
             xref_start: 0,
             xref_recovery: None,
             encryption_state: None,
+            linearization: None,
+            xref_section_count: 0,
         }
+    }
+
+    /// The number of revisions of the file the document was read from: its original version
+    /// and one for each incremental update.
+    ///
+    /// A linearized file holds two cross-reference sections in one revision, the first-page
+    /// section and the main one. A document whose table was rebuilt by scanning, or that was
+    /// not read from a file, counts as one revision.
+    pub fn revision_count(&self) -> usize {
+        let linearized = usize::from(self.linearization.is_some() && self.xref_section_count >= 2);
+        self.xref_section_count.saturating_sub(linearized).max(1)
     }
 
     const DEREF_LIMIT: usize = 128;
@@ -238,39 +276,39 @@ impl Document {
     }
 
     pub fn traverse_objects<A: Fn(&mut Object)>(&mut self, action: A) -> Vec<ObjectId> {
-        fn traverse_array<A: Fn(&mut Object)>(
-            array: &mut [Object], action: &A, refs: &mut Vec<ObjectId>, seen: &mut HashSet<ObjectId>,
-        ) {
+        self.traverse_objects_inner(action).order
+    }
+
+    /// Traverse objects from trailer recursively, collecting each referenced object ID once.
+    /// A set records the IDs already seen, so the traversal takes time linear in the
+    /// number of references.
+    pub(crate) fn traverse_objects_inner<A: Fn(&mut Object)>(&mut self, action: A) -> TraversedReferences {
+        fn traverse_array<A: Fn(&mut Object)>(array: &mut [Object], action: &A, refs: &mut TraversedReferences) {
             for item in array.iter_mut() {
-                traverse_object(item, action, refs, seen);
+                traverse_object(item, action, refs);
             }
         }
-        fn traverse_dictionary<A: Fn(&mut Object)>(
-            dict: &mut Dictionary, action: &A, refs: &mut Vec<ObjectId>, seen: &mut HashSet<ObjectId>,
-        ) {
-            for (_, value) in dict.iter_mut() {
-                traverse_object(value, action, refs, seen);
+        fn traverse_dictionary<A: Fn(&mut Object)>(dict: &mut Dictionary, action: &A, refs: &mut TraversedReferences) {
+            for (_, v) in dict.iter_mut() {
+                traverse_object(v, action, refs);
             }
         }
-        fn traverse_object<A: Fn(&mut Object)>(
-            object: &mut Object, action: &A, refs: &mut Vec<ObjectId>, seen: &mut HashSet<ObjectId>,
-        ) {
+        fn traverse_object<A: Fn(&mut Object)>(object: &mut Object, action: &A, refs: &mut TraversedReferences) {
             action(object);
             match object {
-                Object::Array(array) => traverse_array(array, action, refs, seen),
-                Object::Dictionary(dict) => traverse_dictionary(dict, action, refs, seen),
-                Object::Stream(stream) => traverse_dictionary(&mut stream.dict, action, refs, seen),
-                Object::Reference(id) if seen.insert(*id) => refs.push(*id),
+                Object::Array(array) => traverse_array(array, action, refs),
+                Object::Dictionary(dict) => traverse_dictionary(dict, action, refs),
+                Object::Stream(stream) => traverse_dictionary(&mut stream.dict, action, refs),
+                Object::Reference(id) => refs.insert(*id),
                 _ => {}
             }
         }
-        let mut refs = vec![];
-        let mut seen = HashSet::new();
-        traverse_dictionary(&mut self.trailer, &action, &mut refs, &mut seen);
+        let mut refs = TraversedReferences::default();
+        traverse_dictionary(&mut self.trailer, &action, &mut refs);
         let mut index = 0;
-        while index < refs.len() {
-            if let Some(object) = self.objects.get_mut(&refs[index]) {
-                traverse_object(object, &action, &mut refs, &mut seen);
+        while index < refs.order.len() {
+            if let Some(object) = self.objects.get_mut(&refs.order[index]) {
+                traverse_object(object, &action, &mut refs);
             }
             index += 1;
         }
@@ -577,9 +615,10 @@ impl Document {
     pub fn add_page_contents(&mut self, page_id: ObjectId, content: Vec<u8>) -> Result<()> {
         let page = self.get_dictionary(page_id)?;
         let mut current_content_list: Vec<Object> = match page.get(b"Contents") {
-            Ok(Object::Reference(id)) => {
-                vec![Object::Reference(*id)]
-            }
+            Ok(Object::Reference(id)) => match self.get_object(*id) {
+                Ok(Object::Array(arr)) => arr.clone(),
+                _ => vec![Object::Reference(*id)],
+            },
             Ok(Object::Array(arr)) => arr.clone(),
             _ => vec![],
         };
@@ -607,9 +646,8 @@ impl Document {
     /// `max_decompressed_size` bytes (each stream is decoded against the
     /// *remaining* budget, so N streams cannot sum to N times the limit), which
     /// stops a small compressed page stream from inflating without limit when
-    /// processing untrusted PDFs. Use it (and
-    /// [`Document::extract_text_with_limit`]) instead of the unbounded variants
-    /// for input you do not control.
+    /// processing untrusted PDFs. Use it instead of the unbounded
+    /// [`Document::get_page_content`] for input you do not control.
     ///
     /// Returns [`DecompressError::MemoryLimitExceeded`](crate::DecompressError::MemoryLimitExceeded)
     /// if the page content would exceed the limit. Like
@@ -661,13 +699,23 @@ impl Document {
     }
 
     /// Get resources used by a page.
+    ///
+    /// Returns the nearest `/Resources` when it is a dictionary written directly into the page
+    /// or one of its ancestors in the page tree (ISO 32000-1, 7.7.3.4), and the ids of every
+    /// `/Resources` the page and its ancestors refer to.
     pub fn get_page_resources(&self, page_id: ObjectId) -> Result<(Option<&Dictionary>, Vec<ObjectId>)> {
-        fn collect_resources(
-            page_node: &Dictionary, resource_ids: &mut Vec<ObjectId>, doc: &Document,
-            already_seen: &mut HashSet<ObjectId>,
+        fn collect_resources<'a>(
+            page_node: &'a Dictionary, resource_dict: &mut Option<&'a Dictionary>, resource_ids: &mut Vec<ObjectId>,
+            doc: &'a Document, already_seen: &mut HashSet<ObjectId>,
         ) -> Result<()> {
-            if let Ok(resource_id) = page_node.get(b"Resources").and_then(Object::as_reference) {
-                resource_ids.push(resource_id);
+            match page_node.get(b"Resources") {
+                Ok(Object::Reference(resource_id)) => resource_ids.push(*resource_id),
+                // Callers look at this dictionary before the referenced ones, so an ancestor's is
+                // only taken when nothing nearer has `/Resources`.
+                Ok(Object::Dictionary(dict)) if resource_dict.is_none() && resource_ids.is_empty() => {
+                    *resource_dict = Some(dict);
+                }
+                _ => {}
             }
             if let Ok(parent_id) = page_node.get(b"Parent").and_then(Object::as_reference) {
                 if already_seen.contains(&parent_id) {
@@ -678,7 +726,7 @@ impl Document {
                 }
                 already_seen.insert(parent_id);
                 let parent_dict = doc.get_dictionary(parent_id)?;
-                collect_resources(parent_dict, resource_ids, doc, already_seen)?;
+                collect_resources(parent_dict, resource_dict, resource_ids, doc, already_seen)?;
             }
             Ok(())
         }
@@ -686,8 +734,7 @@ impl Document {
         let mut resource_dict = None;
         let mut resource_ids = Vec::new();
         if let Ok(page) = self.get_dictionary(page_id) {
-            resource_dict = page.get(b"Resources").and_then(Object::as_dict).ok();
-            collect_resources(page, &mut resource_ids, self, &mut HashSet::new())?;
+            collect_resources(page, &mut resource_dict, &mut resource_ids, self, &mut HashSet::new())?;
         }
         Ok((resource_dict, resource_ids))
     }
@@ -860,10 +907,31 @@ impl Document {
         Ok(annotations)
     }
 
+    /// The `/Resources` dictionary of a page tree node or, when it has none, the one it
+    /// inherits from the nearest ancestor that has one (ISO 32000-1, 7.7.3.4).
+    pub(crate) fn inherited_resources<'a>(&'a self, mut node: &'a Dictionary) -> Result<Option<&'a Dictionary>> {
+        let mut seen = HashSet::new();
+        loop {
+            if node.has(b"Resources") {
+                return self.get_dict_in_dict(node, b"Resources").map(Some);
+            }
+            let Ok(parent_id) = node.get(b"Parent").and_then(Object::as_reference) else {
+                return Ok(None);
+            };
+            if !seen.insert(parent_id) {
+                return Err(Error::ReferenceCycle(parent_id));
+            }
+            node = self.get_dictionary(parent_id)?;
+        }
+    }
+
     pub fn get_page_images(&'_ self, page_id: ObjectId) -> Result<Vec<PdfImage<'_>>> {
         let mut images = vec![];
         if let Ok(page) = self.get_dictionary(page_id) {
-            let resources = self.get_dict_in_dict(page, b"Resources")?;
+            let Some(resources) = self.inherited_resources(page)? else {
+                // No resources, so no images.
+                return Ok(Vec::default());
+            };
             let xobject = match self.get_dict_in_dict(resources, b"XObject") {
                 Ok(xobject) => xobject,
                 Err(err) => match err {

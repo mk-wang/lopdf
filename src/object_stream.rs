@@ -1,4 +1,5 @@
 use crate::parser;
+use crate::writer::{Style, Writer};
 use crate::{Document, Error, Object, ObjectId, Result, Stream};
 use std::collections::BTreeMap;
 use std::num::TryFromIntError;
@@ -86,8 +87,10 @@ impl ObjectStream {
         let index_block = content.get(..first_offset).ok_or(Error::InvalidOffset(first_offset))?;
 
         let numbers_str = std::str::from_utf8(index_block).map_err(|e| Error::InvalidObjectStream(e.to_string()))?;
+        // A comment is white space, and runs to the end of its line.
         let numbers: Vec<_> = numbers_str
-            .split_whitespace()
+            .split(['\r', '\n'])
+            .flat_map(|line| line.split('%').next().unwrap_or_default().split_whitespace())
             .map(|number| u32::from_str(number).ok())
             .collect();
         let len = numbers.len() / 2 * 2; // Ensure only pairs.
@@ -105,16 +108,14 @@ impl ObjectStream {
                 warn!("out-of-bounds offset in object stream");
                 return None;
             }
-            // Skip leading whitespace — some PDFs emit newlines before objects in ObjStm
-            let mut start = offset;
-            while start < content.len() && content[start].is_ascii_whitespace() {
-                start += 1;
-            }
-            if start >= content.len() {
+            // Skip white space and comments before the object, such as the newlines some PDFs
+            // emit there and the comment that qpdf writes in QDF files.
+            let (rest, ()) = parser::space(&content[offset..]).ok()?;
+            if rest.is_empty() {
                 warn!("only whitespace after offset in object stream");
                 return None;
             }
-            let object = parser::direct_object(&content[start..])?;
+            let object = parser::direct_object(rest)?;
 
             Some(((id, 0), object))
         };
@@ -172,12 +173,22 @@ impl ObjectStream {
     /// stream stores them sorted, and both the offset table and the body walk
     /// them in that order. The order comes from [`Self::sorted_object_ids`], so
     /// the body and the cross-reference indices cannot drift apart.
-    fn sorted_serializations(&self) -> Result<Vec<(ObjectId, Vec<u8>)>> {
-        self.sorted_object_ids()
+    fn sorted_serializations(&self, style: Style) -> Result<Vec<(ObjectId, Vec<u8>)>> {
+        let members: Vec<(ObjectId, &Object)> = self
+            .sorted_object_ids()
             .into_iter()
-            .map(|id| {
+            .map(|id| (id, &self.objects[&id]))
+            .collect();
+        Self::serializations(&members, style)
+    }
+
+    /// `members`, in the order given, each paired with its serialization.
+    fn serializations(members: &[(ObjectId, &Object)], style: Style) -> Result<Vec<(ObjectId, Vec<u8>)>> {
+        members
+            .iter()
+            .map(|&(id, object)| {
                 let mut bytes = Vec::new();
-                crate::writer::Writer::write_object(&mut bytes, &self.objects[&id])?;
+                Writer::write_styled_object(&mut bytes, object, style)?;
                 Ok((id, bytes))
             })
             .collect()
@@ -212,19 +223,22 @@ impl ObjectStream {
 
     /// Build the stream content in the format required by PDF spec
     pub fn build_stream_content(&self) -> Result<Vec<u8>> {
-        self.build_body().map(|(content, _)| content)
+        self.build_body(Style::default()).map(|(content, _)| content)
     }
 
     /// The object stream body — the offset table followed by the serialized
     /// objects — together with the `/First` offset, which is where the table
     /// ends. Both are needed to build the stream, so they are produced together
     /// rather than by serializing the members twice.
-    fn build_body(&self) -> Result<(Vec<u8>, usize)> {
+    fn build_body(&self, style: Style) -> Result<(Vec<u8>, usize)> {
         if self.objects.is_empty() {
             return Ok((Vec::new(), 0));
         }
+        Self::body_of(self.sorted_serializations(style)?)
+    }
 
-        let members = self.sorted_serializations()?;
+    /// The body and `/First` offset of an object stream holding `members` in this order.
+    fn body_of(members: Vec<(ObjectId, Vec<u8>)>) -> Result<(Vec<u8>, usize)> {
         let table = Self::offset_table(&members);
         let first_offset = table.len();
 
@@ -241,19 +255,42 @@ impl ObjectStream {
 
     /// Convert to a Stream object ready for insertion into a PDF
     pub fn to_stream_object(&self) -> Result<Stream> {
-        let (content, first_offset) = self.build_body()?;
+        self.to_styled_stream_object(Style::default())
+    }
 
+    /// [`Self::to_stream_object`] with the members serialized in the layout that `style` asks
+    /// for, as a save with [`crate::SaveOptions::ascii`] or [`crate::SaveOptions::pretty`]
+    /// writes them.
+    pub(crate) fn to_styled_stream_object(&self, style: Style) -> Result<Stream> {
+        let (content, first_offset) = self.build_body(style)?;
+        Self::stream_of(content, first_offset, self.objects.len(), self.compression_level)
+    }
+
+    /// The object stream holding `members` (in this order, which must be the id order) as
+    /// [`Self::to_styled_stream_object`] builds it, serialized from the objects where they are
+    /// instead of from copies held by an [`ObjectStream`].
+    pub(crate) fn styled_stream_of(
+        members: &[(ObjectId, &Object)], compression_level: u32, style: Style,
+    ) -> Result<Stream> {
+        if members.is_empty() {
+            return Self::stream_of(Vec::new(), 0, 0, compression_level);
+        }
+        let (content, first_offset) = Self::body_of(Self::serializations(members, style)?)?;
+        Self::stream_of(content, first_offset, members.len(), compression_level)
+    }
+
+    fn stream_of(content: Vec<u8>, first_offset: usize, count: usize, compression_level: u32) -> Result<Stream> {
         let dict = dictionary! {
             "Type" => "ObjStm",
-            "N" => self.objects.len() as i64,
+            "N" => count as i64,
             "First" => first_offset as i64,
         };
 
         let mut stream = Stream::new(dict, content);
 
         // Apply compression - object streams should always be compressed
-        if self.compression_level > 0 {
-            let compressed = crate::object::zlib_compress(&stream.content, self.compression_level)?;
+        if compression_level > 0 {
+            let compressed = crate::object::zlib_compress(&stream.content, compression_level)?;
             stream.dict.set("Filter", "FlateDecode");
             stream.set_content(compressed);
         }
